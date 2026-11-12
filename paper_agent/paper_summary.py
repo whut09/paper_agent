@@ -1679,7 +1679,7 @@ def _capture_captioned_tables(
     seen_boxes: set[tuple[int, int, int, int, int]],
 ) -> list[PaperAsset]:
     assets: list[PaperAsset] = []
-    lines = _page_text_lines(page)
+    lines = _merge_fragmented_table_caption_lines(_page_text_lines(page), page)
 
     table_index = 0
     for line_index, line in enumerate(lines):
@@ -3407,6 +3407,49 @@ def _caption_is_table(caption: str) -> bool:
     )
 
 
+def _merge_fragmented_table_caption_lines(lines: list[TextLine], page: fitz.Page) -> list[TextLine]:
+    """Recover table labels split into adjacent text blocks by PDF extraction."""
+    consumed: set[int] = set()
+    merged: list[TextLine] = []
+    for index, anchor in enumerate(lines):
+        if index in consumed or not re.fullmatch(r"(?i)(?:table|tab\.)", anchor.text.strip()):
+            continue
+        parts = [anchor]
+        text = anchor.text.strip()
+        right = anchor.rect.x1
+        left, column_right = _caption_column_bounds(page, anchor.rect)
+        for candidate in lines[index + 1:]:
+            if candidate.rect.y0 > anchor.rect.y1 + 3.5:
+                break
+            if abs(candidate.rect.y0 - anchor.rect.y0) > 3.5:
+                continue
+            gap = candidate.rect.x0 - right
+            if gap < -1 or gap > 16:
+                if gap > 16:
+                    break
+                continue
+            if not _line_belongs_to_column(candidate.rect, left, column_right, min_overlap=0.35):
+                continue
+            proposed = f"{text} {candidate.text.strip()}".strip()
+            if _caption_is_table(proposed) and re.search(r"[.:：|]\s*$", proposed):
+                parts.append(candidate)
+                text = proposed
+                break
+            if re.fullmatch(r"(?i)(?:table|tab\.)\s*\d+[A-Za-z]?", proposed):
+                parts.append(candidate)
+                text = proposed
+                right = candidate.rect.x1
+                continue
+            break
+        if len(parts) == 1 or not re.search(r"[.:：|]\s*$", text):
+            continue
+        consumed.update(i for part in parts for i, item in enumerate(lines) if item is part)
+        merged.append(TextLine(text=text, rect=_merge_rects([part.rect for part in parts])))
+    result = [item for i, item in enumerate(lines) if i not in consumed]
+    result.extend(merged)
+    return sorted(result, key=lambda item: (round(item.rect.y0, 1), item.rect.x0))
+
+
 def _table_rect_for_caption(
     page: fitz.Page,
     caption_rect: fitz.Rect,
@@ -4082,6 +4125,12 @@ def _caption_text_and_rect(
 ) -> tuple[str, fitz.Rect]:
     caption_line = lines[caption_index]
     seed_indices = _caption_same_row_indices(lines, caption_index, page)
+    if kind == "table":
+        seed_indices = [
+            index
+            for index in seed_indices
+            if lines[index].rect.x0 >= caption_line.rect.x0 - 1
+        ]
     seed_lines = [lines[index] for index in seed_indices]
     seed_rect = _merge_rects([line.rect for line in seed_lines])
     left, right = _caption_column_bounds(page, seed_rect)
@@ -4090,6 +4139,7 @@ def _caption_text_and_rect(
         for line in lines
         if line.rect.y0 >= seed_rect.y0 - 3
         and line.rect.y0 <= seed_rect.y1 + 210
+        and (kind != "table" or line.rect.x0 >= left - 1)
         and _line_belongs_to_column(line.rect, left, right, min_overlap=0.35)
     ]
     row_groups = _group_lines_by_row(nearby_lines)

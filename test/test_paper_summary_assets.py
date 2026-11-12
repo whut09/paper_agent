@@ -28,6 +28,7 @@ from paper_agent.paper_summary import (
     _build_knowledge_graph,
     _caption_is_figure,
     _caption_is_table,
+    _merge_fragmented_table_caption_lines,
     _expand_composite_table_rect,
     _expanded_captioned_figure_body_rect,
     _caption_row_starts_adjacent_visual,
@@ -1599,6 +1600,28 @@ def test_fragmented_left_caption_does_not_pollute_adjacent_right_table_caption()
     assert "Repository" not in caption
     assert "application composition" not in caption
     assert rect.x0 >= 250
+
+
+def test_fragmented_table_caption_is_recovered_without_matching_body_reference():
+    class FakePage:
+        rect = fitz.Rect(0, 0, 612, 792)
+
+    lines = [
+        line("Complexity analysis.", 134.7, 511.68, 244.7, 521.65),
+        line("Table", 256.8, 511.69, 280.9, 521.65),
+        line("2", 289.6, 511.69, 294.6, 521.65),
+        line("re-", 303.3, 511.69, 315.0, 521.65),
+        line("Table", 324.9, 513.13, 350.3, 522.10),
+        line("2:", 359.3, 513.13, 367.6, 522.10),
+        line("Complexity", 376.6, 511.73, 422.9, 523.02),
+    ]
+
+    recovered = _merge_fragmented_table_caption_lines(lines, FakePage())
+    captions = [item for item in recovered if _caption_is_table(item.text)]
+
+    assert len(captions) == 1
+    assert captions[0].text == "Table 2:"
+    assert captions[0].rect.x0 >= 324
 
 
 def test_subfigure_headings_below_caption_start_a_new_visual_object():
