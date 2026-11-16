@@ -25,7 +25,7 @@ def main() -> int:
     args = parser.parse_args()
     ConfigManager.custome_config(args.config)
     config = ConfigManager.all()
-    envs = {key: str(config.get(key, "")) for key in (
+    envs = {key: str(config.get(key) or "") for key in (
         "CODEX_BASE_URL", "CODEX_API_KEY", "CODEX_MODEL", "CODEX_USE_PROXY",
         "CODEX_PROXY", "CODEX_WIRE_API",
     )}

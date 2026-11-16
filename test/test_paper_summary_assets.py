@@ -1883,6 +1883,29 @@ def test_captioned_figure_crop_includes_text_labels_tightly_above_graphic():
     assert rect.y1 < caption.rect.y0
 
 
+def test_figure_crop_ignores_vertical_arxiv_margin_but_keeps_top_label():
+    class FakePage:
+        rect = fitz.Rect(0, 0, 612, 792)
+
+        def get_text(self, kind):
+            return {"blocks": [{"type": 1, "bbox": (138, 262, 477, 353)}]}
+
+        def get_drawings(self):
+            return []
+
+    caption = line("Fig. 1: Comparison.", 135, 359, 481, 368)
+    lines = [
+        line("arXiv:2512.23709v3 [cs.CV]", 24, 219, 44, 573),
+        line("author@example.com", 185, 227, 430, 236),
+        line("Comparison", 200, 258, 260, 266),
+        caption,
+    ]
+    rect = _visual_rect_for_caption(FakePage(), caption.rect, lines)
+    assert rect is not None
+    assert rect.y0 == 258
+    assert rect.y1 < caption.rect.y0
+
+
 def test_captioned_figure_crop_trims_front_matter_above_first_page_figure():
     class FakePage:
         rect = fitz.Rect(0, 0, 612, 792)

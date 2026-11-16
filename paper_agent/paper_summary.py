@@ -4433,6 +4433,9 @@ def _expand_figure_region_with_adjacent_labels(
             continue
         if region.y0 - line.rect.y1 > 8:
             continue
+        # Vertical page-margin text can span the figure without being a label.
+        if line.rect.y1 > region.y0 + 10:
+            continue
         if _horizontal_overlap_fraction(line.rect, left, right) <= 0.08:
             continue
         text = _clean_xml_text(line.text).strip()
