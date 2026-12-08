@@ -21,10 +21,18 @@ def model_request_rejection_code(exc: BaseException) -> str:
         cause = current.__cause__ or current.__context__
         if cause is not None:
             pending.append(cause)
-        text = str(current).lower()
-        if "request_check_blocked" in text or "model_request_blocked" in text:
+        body = getattr(current, "body", None)
+        fields = (body.get("type"), body.get("detail")) if isinstance(body, dict) else (body,)
+        text = " ".join(str(value) for value in (current, getattr(current, "code", None), *fields) if value).lower()
+        if any(marker in text for marker in (
+            "request_check_blocked", "model_request_blocked", "request rejected by preflight safety checks",
+            "content_filter", "content_policy_violation", "safety_violation",
+        )):
             return "model_request_blocked"
-        if getattr(current, "status_code", None) in {401, 403} or re.search(r"\bHTTP\s+(?:401|403)\b", text, re.I):
+        if getattr(current, "status_code", None) in {401, 403} or re.search(
+            r"\b(?:http\s+(?:401|403)|invalid_api_key|authentication_error|permission_denied|model_access_denied)\b",
+            text,
+        ):
             access_denied = True
     return "model_access_denied" if access_denied else ""
 

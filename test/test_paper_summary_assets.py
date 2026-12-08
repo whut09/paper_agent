@@ -1497,6 +1497,23 @@ def test_core_info_enrichment_replaces_model_metadata_with_pdf_metadata(tmp_path
     assert "- 机构: Example University" in result
 
 
+def test_front_matter_keeps_embedded_authors_for_wrapped_title_and_names(tmp_path):
+    pdf_path = tmp_path / "wrapped.pdf"
+    names = ["Alice Smith", "Bob Jones", "Chen Wang", "Dana Brown"]
+    with fitz.open() as document:
+        page = document.new_page(width=612, height=792)
+        page.insert_text((100, 130), "Wide Field Imaging with\nComputational Mirrors", fontsize=14)
+        page.insert_text((100, 180), "Alice Smith1, Bob Jones1, Chen Wang1, and Dana\nBrown2")
+        page.insert_text((100, 220), "1 Example University")
+        page.insert_text((100, 250), "Abstract. Optical imaging")
+        document.set_metadata({"author": "; ".join(names)})
+        document.save(pdf_path)
+
+    metadata = _extract_front_matter_metadata(pdf_path)
+    assert metadata["作者"] == "、".join(names)
+    assert metadata["机构"] == "Example University"
+
+
 def test_substance_guard_requires_evidence_rich_background_paragraphs():
     issues = _report_substance_issues(
         "## 背景与问题\n只有一段很短的背景。\n\n"

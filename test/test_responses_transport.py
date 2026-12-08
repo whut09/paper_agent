@@ -57,6 +57,149 @@ def test_responses_never_accepts_incomplete_report(ending):
     assert stream.closed
 
 
+def test_sdk_error_frame_retries_responses_and_discards_partial_output(monkeypatch):
+    requests = []
+
+    def transport(request):
+        requests.append(request.url.path)
+        frames = ['data: {"type":"response.output_text.delta","delta":"partial"}\n\n']
+        if len(requests) == 1:
+            frames.append('data: {"error":{"code":"server_error"}}\n\n')
+        else:
+            frames = [
+                'data: {"type":"response.output_text.delta","delta":"complete"}\n\n',
+                'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+            ]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="".join(frames))
+
+    monkeypatch.setattr(ps.time, "sleep", lambda *_: None)
+    with openai.OpenAI(
+        base_url="https://example.test/v1",
+        api_key="test-key",
+        http_client=httpx.Client(transport=httpx.MockTransport(transport)),
+        max_retries=0,
+    ) as client:
+        assert ps._chat(client, "test-model", "paper evidence", max_attempts=2) == "complete"
+    assert requests == ["/v1/responses", "/v1/responses"]
+
+
+def test_responses_output_limit_retries_with_more_tokens_and_requires_completion():
+    requests = []
+    streams = []
+
+    def create(**request):
+        requests.append(request)
+        if len(requests) == 1:
+            stream = Stream([
+                SimpleNamespace(type="response.output_text.delta", delta="partial report"),
+                SimpleNamespace(
+                    type="response.incomplete",
+                    response=SimpleNamespace(incomplete_details=SimpleNamespace(reason="max_output_tokens")),
+                ),
+            ])
+        else:
+            stream = Stream([
+                SimpleNamespace(type="response.output_text.delta", delta="complete report"),
+                SimpleNamespace(type="response.completed", response=SimpleNamespace(status="completed")),
+            ])
+        streams.append(stream)
+        return stream
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    assert ps._chat(client, "test-model", "paper evidence", max_tokens=1400, max_attempts=2) == "complete report"
+    assert [r["max_output_tokens"] for r in requests] == [1400, 4096]
+    assert requests[0]["input"] == requests[1]["input"]
+    assert all(stream.closed for stream in streams)
+
+
+def test_responses_output_limit_does_not_retry_past_cap():
+    client, _, requests = client_for([
+        SimpleNamespace(
+            type="response.incomplete",
+            response=SimpleNamespace(incomplete_details=SimpleNamespace(reason="max_output_tokens")),
+        ),
+    ])
+    with pytest.raises(RuntimeError, match="model_output_limit"):
+        ps._chat(client, "test-model", "paper evidence", max_tokens=8192, max_attempts=4)
+    assert [r["max_output_tokens"] for r in requests] == [8192, 16384]
+
+
+@pytest.mark.parametrize("body,reason", [
+    ({"code": "request_check_blocked", "request_id": "stream-403"}, "model_request_blocked"),
+    ({"code": "invalid_api_key"}, "model_access_denied"),
+    ({"type": "content_filter"}, "model_request_blocked"),
+])
+def test_terminal_sdk_stream_error_never_retries(monkeypatch, body, reason):
+    calls = []
+
+    def create(**request):
+        calls.append(request)
+        raise openai.APIError(
+            "An error occurred during streaming",
+            request=httpx.Request("POST", "https://example.test/v1/responses"), body=body,
+        )
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    monkeypatch.setattr(ps.time, "sleep", lambda *_: pytest.fail("must not retry a gateway denial"))
+    for _ in range(2):
+        with pytest.raises(RuntimeError) as caught:
+            ps._chat(client, "test-model", "paper evidence", max_attempts=4)
+        assert ps.model_request_rejection_code(caught.value) == reason
+        if "request_id" in body:
+            assert body["request_id"] in str(caught.value)
+    assert len(calls) == 1
+
+
+def test_sdk_stream_failure_reaches_gui_with_request_id(monkeypatch):
+    from paper_agent.gui import _format_summary_diagnostics
+    from paper_agent.harness.context import PaperWorkflowContext
+
+    def create(**request):
+        raise openai.APIError(
+            "An error occurred during streaming",
+            request=httpx.Request("POST", "https://example.test/v1/responses"),
+            body={"code": "server_error", "request_id": "stream-500"},
+        )
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    monkeypatch.setattr(ps.time, "sleep", lambda *_: None)
+    with pytest.raises(RuntimeError, match="实际请求 2 次.*server_error") as caught:
+        ps._chat(client, "test-model", "paper evidence", max_attempts=2)
+    context = PaperWorkflowContext(
+        input_path="paper.pdf", output_dir=".", pages=None, summary_language="中文", codex_envs={}, max_assets=13,
+    )
+    context.current_stage = "SummarizeContribution"
+    failure = RuntimeError(ps._chunk_summary_error_message(1, 9, caught.value))
+    result = ps._summary_run_result(context, failure)
+    assert result.reason_codes == ["model_stream_failure"]
+    assert not result.downloadable
+    markdown = _format_summary_diagnostics(result)
+    assert "流式响应未完成" in markdown
+    assert "请求 ID：stream-500" in markdown
+    assert "最终检查" not in markdown
+
+
+def test_non_sse_gateway_response_stops_chunk_batch_before_retrying_every_chunk(monkeypatch):
+    requests = []
+
+    def create(**request):
+        requests.append(request)
+        raise openai.APIError(
+            "An error occurred during streaming",
+            request=httpx.Request("POST", "https://example.test/v1/responses"),
+            body="upstream returned non-SSE response",
+        )
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    monkeypatch.setattr(ps, "_chunk_text", lambda *_: [f"chunk {i}" for i in range(9)])
+    monkeypatch.setattr(ps, "_codex_summary_concurrency", lambda: 3)
+    monkeypatch.setattr(ps, "_codex_chat_attempts", lambda: 4)
+    monkeypatch.setattr(ps.time, "sleep", lambda *_: None)
+    with pytest.raises(RuntimeError, match="model_stream_failure.*non-SSE response"):
+        ps._summarize_chunks_with_codex(client, "test-model", "paper evidence", [], "中文")
+    assert len(requests) == 6
+
+
 def test_responses_524_does_not_fall_back_to_nonstream_chat():
     response = httpx.Response(524, request=httpx.Request("POST", "https://example.test/v1/responses"))
     calls = []

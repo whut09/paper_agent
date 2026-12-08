@@ -1466,6 +1466,10 @@ def _summary_run_result(
             reason_codes.append(rejection_code)
         elif _is_model_configuration_error_text(lowered):
             reason_codes.append("model_configuration_error")
+        elif "model_output_limit" in lowered:
+            reason_codes.append("model_output_limit")
+        elif "model_stream_failure" in lowered:
+            reason_codes.append("model_stream_failure")
         elif any(token in lowered for token in timeout_tokens):
             reason_codes.append("verifier_transport_failure" if context.current_stage == "VerifyClaims" else "network_timeout")
         elif any(token in lowered for token in connection_tokens):
@@ -5932,7 +5936,7 @@ def _summarize_chunks_with_codex(
                         idx = _idx
                     except Exception as exc:
                         failed_chunks[idx] = exc
-                        if model_request_rejection_code(exc):
+                        if isinstance(exc, _ModelStreamProtocolError) or model_request_rejection_code(exc):
                             terminal_error = (idx, exc)
                         continue
                     results[idx - 1] = note
@@ -5946,7 +5950,7 @@ def _summarize_chunks_with_codex(
                 try:
                     summary = future.result()
                 except Exception as exc:
-                    if model_request_rejection_code(exc):
+                    if isinstance(exc, _ModelStreamProtocolError) or model_request_rejection_code(exc):
                         terminal_error = (0, exc)
                     continue
                 partial_records.append(
@@ -5954,8 +5958,8 @@ def _summarize_chunks_with_codex(
                 )
                 _write_partial_integration_cache(partial_cache_path, partial_records, total)
             if terminal_error is not None:
-                # Drain already-running work to retain successful notes, but
-                # cancel queued work and never enqueue retries or fallbacks.
+                # Keep successful in-flight notes and stop scheduling requests
+                # after a gateway denial or a persistent stream protocol error.
                 for future in list(active):
                     if future.cancel():
                         active.pop(future)
@@ -5965,6 +5969,8 @@ def _summarize_chunks_with_codex(
         idx, exc = terminal_error
         if idx:
             raise RuntimeError(_chunk_summary_error_message(idx, total, exc)) from exc
+        if isinstance(exc, _ModelStreamProtocolError):
+            raise RuntimeError(f"半篇整合的模型流式响应未完成：{exc}") from exc
         raise RuntimeError(f"半篇整合被模型网关拒绝，已停止生成：{exc}") from exc
     retry_errors: list[tuple[int, Exception]] = []
     for idx in sorted(failed_chunks):
@@ -5974,7 +5980,7 @@ def _summarize_chunks_with_codex(
             _idx, note = summarize_one(idx, chunks_by_idx[idx])
             idx = _idx
         except Exception as exc:
-            if model_request_rejection_code(exc):
+            if isinstance(exc, _ModelStreamProtocolError) or model_request_rejection_code(exc):
                 raise RuntimeError(_chunk_summary_error_message(idx, total, exc)) from exc
             retry_errors.append((idx, exc))
             continue
@@ -10425,13 +10431,13 @@ def _run_verification_agent(
             model,
             prompt,
             system_prompt=CRITIC_SYSTEM_PROMPT,
-            max_tokens=1600,
+            max_tokens=4096,
             max_attempts=1,
         )
     except RuntimeError as exc:
         if model_request_rejection_code(exc):
             raise
-        transport_message = f"Verifier Agent 超时，已降级为本地 Guard 校验并允许生成 Word：{_clean_xml_text(str(exc))[:260]}"
+        transport_message = f"模型复核请求未完成，已使用本地 Guard 校验：{_clean_xml_text(str(exc))[:260]}"
         return VerificationResult(
             True,
             [],
@@ -11220,6 +11226,14 @@ def _create_chat_completion(client: openai.OpenAI, request: dict):
     return client.chat.completions.create(**request)
 
 
+class _ResponsesOutputLimitError(RuntimeError):
+    pass
+
+
+class _ModelStreamProtocolError(RuntimeError):
+    pass
+
+
 def _responses_stream_content(client: openai.OpenAI, request: dict) -> str:
     """Accept only a completed Responses stream, and close it on timeout."""
     messages = request["messages"]
@@ -11254,15 +11268,20 @@ def _responses_stream_content(client: openai.OpenAI, request: dict) -> str:
                 elif event_type == "response.completed":
                     response = getattr(event, "response", None)
                     if response is not None and getattr(response, "status", "completed") != "completed":
-                        raise RuntimeError("Responses 流式请求未完整完成。")
+                        raise RuntimeError("model_stream_failure：Responses 结束事件未确认请求完整完成。")
                     text = "".join(chunks) or _completion_content(response)
                     return _postprocess_summary(text)
                 elif event_type in {"response.failed", "response.incomplete", "error"}:
                     response = getattr(event, "response", None)
-                    detail = getattr(event, "message", None) or getattr(response, "error", None) or getattr(response, "incomplete_details", None)
+                    incomplete = getattr(response, "incomplete_details", None)
+                    if event_type == "response.incomplete" and getattr(incomplete, "reason", None) == "max_output_tokens":
+                        raise _ResponsesOutputLimitError(
+                            "model_output_limit：Responses 达到 max_output_tokens，已丢弃不完整内容。"
+                        )
+                    detail = getattr(event, "message", None) or getattr(response, "error", None) or incomplete
                     error_code = getattr(event, "code", None) or ""
-                    raise RuntimeError(f"Responses 流式请求失败（{event_type}，{error_code}）：{detail}")
-            raise RuntimeError("Responses 流式连接提前结束，未收到 response.completed，已丢弃不完整内容。")
+                    raise RuntimeError(f"model_stream_failure：Responses 返回异常结束事件（{event_type}，{error_code}）：{detail}")
+            raise RuntimeError("model_stream_failure：Responses 流式连接提前结束，未收到 response.completed，已丢弃不完整内容。")
         finally:
             stream.close()
 
@@ -11281,7 +11300,7 @@ def _responses_stream_content(client: openai.OpenAI, request: dict) -> str:
 
 
 def _responses_endpoint_unsupported(exc: openai.APIStatusError) -> bool:
-    if _is_model_configuration_error(exc):
+    if _is_model_configuration_error(exc) or model_request_rejection_code(exc):
         return False
     status = int(getattr(exc, "status_code", 0) or 0)
     text = str(exc).lower()
@@ -11365,6 +11384,24 @@ def _release_model_call_count(client: object | None) -> int:
         return _MODEL_CALL_COUNTS.pop(id(client), 0)
 
 
+def _model_stream_error_detail(exc: openai.APIError, api_key: str) -> str:
+    # The SDK can raise APIError after a successful HTTP response. Gateways
+    # sometimes supply a code or a string body without a message field.
+    body = exc.body if isinstance(exc.body, dict) else {}
+    status = str(body.get("status_code") or body.get("status") or "")
+    request_id = str(body.get("request_id") or getattr(exc, "request_id", None) or "")
+    details = [f"HTTP {status}"] if re.fullmatch(r"[45][0-9]{2}", status) else []
+    details.extend(str(value) for value in (exc.code, body.get("type")) if value)
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
+        details.append(f"request id: {request_id}")
+    message = body.get("message") or body.get("detail") or (exc.body if isinstance(exc.body, str) else str(exc))
+    details.append(str(message))
+    detail = _clean_xml_text("；".join(details))
+    if api_key:
+        detail = detail.replace(api_key, "[redacted]")
+    return detail[:420]
+
+
 def _chat(
     client: openai.OpenAI | None,
     model: str,
@@ -11435,12 +11472,20 @@ def _chat(
                     return stream_content
             except Exception as exc:
                 stream_error = exc
-            if isinstance(stream_error, openai.APIStatusError):
+            if isinstance(stream_error, openai.APIError):
                 raise stream_error
             last_error = stream_error or RuntimeError("Codex 接口返回空内容。")
             if attempt + 1 >= max_attempts:
                 break
             time.sleep(_chat_retry_delay(attempt))
+        except _ResponsesOutputLimitError as exc:
+            last_error = exc
+            if not max_tokens or max_tokens >= 16384 or attempt + 1 >= max_attempts:
+                break
+            # The Responses limit includes reasoning as well as visible text.
+            next_limit = min(max(4096, max_tokens * 2), 16384)
+            logger.info("Responses reached max_output_tokens; retrying with %d instead of %d", next_limit, max_tokens)
+            max_tokens = next_limit
         except openai.APIStatusError as exc:
             last_error = exc
             if model_request_rejection_code(exc):
@@ -11459,12 +11504,19 @@ def _chat(
             if attempt + 1 >= max_attempts:
                 break
             time.sleep(_chat_retry_delay(attempt))
-        except (RuntimeError, TimeoutError, httpx.HTTPError) as exc:
+        except (openai.APIError, RuntimeError, TimeoutError, httpx.HTTPError) as exc:
+            if isinstance(exc, openai.APIError):
+                detail = _model_stream_error_detail(exc, getattr(client, "api_key", ""))
+                error_type = _ModelStreamProtocolError if "non-sse response" in detail.lower() else RuntimeError
+                error = error_type(f"model_stream_failure：{detail}")
+                error.__cause__ = exc
+                exc = error
             last_error = exc
             if model_request_rejection_code(exc):
                 client._paper_terminal_rejection = exc
                 break
-            if attempt + 1 >= max_attempts:
+            retry_limit = min(max_attempts, 2) if isinstance(exc, _ModelStreamProtocolError) else max_attempts
+            if _is_model_configuration_error(exc) or attempt + 1 >= retry_limit:
                 break
             time.sleep(_chat_retry_delay(attempt))
     if isinstance(last_error, openai.APIStatusError):
@@ -11492,7 +11544,8 @@ def _chat(
             "如果接口确实很慢，可以在 config.local.json 中设置 CODEX_STREAM_TIMEOUT_SECONDS。"
         ) from last_error
     if last_error is not None:
-        raise RuntimeError(f"Codex 接口调用失败，已重试 {max_attempts} 次仍未返回有效内容：{last_error}") from last_error
+        error_type = _ModelStreamProtocolError if isinstance(last_error, _ModelStreamProtocolError) else RuntimeError
+        raise error_type(f"Codex 接口调用失败，实际请求 {attempt + 1} 次，未返回有效内容：{last_error}") from last_error
     raise RuntimeError("Codex 接口调用失败：未返回有效响应。")
 
 
@@ -12761,6 +12814,7 @@ def _extract_front_matter_metadata(source_pdf: Path) -> dict[str, str]:
         if not document.page_count:
             return {}
         page = document[0]
+        embedded_authors = " ".join(_clean_xml_text((document.metadata or {}).get("author") or "").split())
         blocks = sorted(page.get_text("blocks"), key=lambda block: (block[1], block[0]))
         abstract_y = next(
             (
@@ -12780,11 +12834,12 @@ def _extract_front_matter_metadata(source_pdf: Path) -> dict[str, str]:
             if not lines:
                 continue
             for line in lines:
-                author_line = re.sub(r"[\u2217*]+", "", line).strip(" ,;")
-                for author in re.split(r"\s*[,;]\s*|\s+and\s+", author_line):
-                    author = re.sub(r"^and\s+", "", author).strip()
-                    if _looks_like_front_matter_author(author):
-                        authors.append(author)
+                if not embedded_authors:
+                    author_line = re.sub(r"[\u2217*]+", "", line).strip(" ,;")
+                    for author in re.split(r"\s*[,;]\s*|\s+and\s+", author_line):
+                        author = re.sub(r"^and\s+", "", author).strip()
+                        if _looks_like_front_matter_author(author):
+                            authors.append(author)
                 if re.search(r"\b(?:university|institute|college|laborator(?:y|ies)|lab|school)\b", line, re.I):
                     institution = re.sub(r"^[\d*\u2217\s]+", "", line).strip(" ,;|-^")
                     if institution and institution not in institutions:
@@ -12795,7 +12850,9 @@ def _extract_front_matter_metadata(source_pdf: Path) -> dict[str, str]:
             full_text,
         )
         metadata: dict[str, str] = {}
-        if authors:
+        if embedded_authors:
+            metadata["作者"] = re.sub(r"\s*;\s*", "、", embedded_authors)
+        elif authors:
             metadata["作者"] = "、".join(dict.fromkeys(authors))
         if institutions:
             metadata["机构"] = "；".join(dict.fromkeys(institutions))

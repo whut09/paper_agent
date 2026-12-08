@@ -62,6 +62,8 @@ _ACTION_OVERRIDES = {
     "unresolved_asset_marker": ("rewrite_asset_marker", "regenerate_docx"),
     "workflow_incomplete": ("resume_from_last_checkpoint", "inspect_trace_json"),
     "workflow_stage_failed": ("retry_failed_stage", "inspect_trace_json"),
+    "model_stream_failure": ("resume_from_last_checkpoint", "inspect_model_gateway_logs"),
+    "model_output_limit": ("resume_from_last_checkpoint", "inspect_model_output_limit"),
     "model_request_blocked": ("contact_gateway_admin_with_request_id", "inspect_gateway_preflight_policy"),
     "model_access_denied": ("check_gateway_credentials_and_permissions", "contact_gateway_admin_with_request_id"),
 }
@@ -333,8 +335,12 @@ def build_acceptance_result(context: Any, *, model_call_count: int = 0) -> Migra
         node = failed_nodes[-1]
         error_message = "; ".join(node.get("errors") or ()) or f"{node.get('node')} failed"
         rejection_code = model_request_rejection_code(RuntimeError(error_message))
+        failure_code = next(
+            (code for code in ("model_output_limit", "model_stream_failure") if code in error_message),
+            "workflow_stage_failed",
+        )
         if rejection_code or not blockers:
-            blockers.insert(0, _blocker(rejection_code or "workflow_stage_failed", error_message, stage=str(node.get("node") or "workflow")))
+            blockers.insert(0, _blocker(rejection_code or failure_code, error_message, stage=str(node.get("node") or "workflow")))
 
     if blockers:
         status = "blocked"

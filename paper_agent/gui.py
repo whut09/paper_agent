@@ -937,13 +937,27 @@ def _summary_failure_explanation(result: SummaryRunResult) -> tuple[str, str]:
     if rejection_code:
         request_match = re.search(r"request id:\s*([A-Za-z0-9_-]+)", message, re.I)
         request_hint = f" 请求 ID：{request_match.group(1)}。" if request_match else ""
-        issue = "模型网关预检拒绝了请求（HTTP 403）。" if rejection_code == "model_request_blocked" else "模型接口拒绝访问。"
+        issue = "模型接口拒绝访问。"
+        if rejection_code == "model_request_blocked":
+            issue = "模型网关预检拒绝了请求（HTTP 403）。" if "http 403" in lowered else "模型网关拒绝了请求。"
         cause = (
             "这不是网络超时，也不是 Word 最终检查失败。"
             "请让当前 CODEX_BASE_URL 的接口管理员核查访问权限及预检拒绝原因；"
             "程序不会自动重试或切换接口绕过拒绝。" + request_hint
         )
         return issue, cause
+    if "model_output_limit" in result.reason_codes:
+        return (
+            "模型生成达到输出长度上限。",
+            "接口在内容完成前截断了输出。重新生成时可以复用已保存的分段笔记。",
+        )
+    if "model_stream_failure" in result.reason_codes or "an error occurred during streaming" in lowered:
+        request_match = re.search(r"request id:\s*([A-Za-z0-9_-]+)", message, re.I)
+        request_hint = f" 请求 ID：{request_match.group(1)}。" if request_match else ""
+        return (
+            "模型服务的流式响应未完成。",
+            "模型接口返回错误或提前关闭连接，未收到完整内容。可以重新生成，已完成的中间结果可用于恢复。" + request_hint,
+        )
     asset_ids = list(dict.fromkeys(re.findall(r"\basset\s+(\d+)\b", lowered)))
     if len(asset_ids) == 1:
         asset_name = f"第 {asset_ids[0]} 个图表截图"
