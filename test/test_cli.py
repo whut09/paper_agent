@@ -33,5 +33,31 @@ class TestCliVersion(unittest.TestCase):
         self.assertNotIn("paper_agent.doclayout", sys.modules)
 
 
+def test_summarize_cli_keeps_unset_model_options_empty(monkeypatch):
+    cli = importlib.import_module("paper_agent.paper_agent")
+    from paper_agent.config import ConfigManager
+
+    captured = {}
+    monkeypatch.setattr(ConfigManager, "custome_config", classmethod(lambda cls, path: None))
+    monkeypatch.setattr(
+        ConfigManager,
+        "get",
+        classmethod(lambda cls, key, default=None: None if key.startswith("CODEX_") else default),
+    )
+
+    def fake_summarize(file, output, *, pages, summary_language, codex_envs, max_assets, progress):
+        captured.update(codex_envs)
+        return "out.docx"
+
+    from paper_agent.harness import workflow
+
+    monkeypatch.setattr(workflow, "summarize_paper", fake_summarize)
+
+    assert cli.main(["summarize", "paper.pdf", "--config", "config.local.json"]) == 0
+    assert captured["CODEX_WIRE_API"] == ""
+    assert captured["CODEX_PROXY"] == ""
+    assert captured["CODEX_USE_PROXY"] == ""
+
+
 if __name__ == "__main__":
     unittest.main()
