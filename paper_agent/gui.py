@@ -946,6 +946,16 @@ def _summary_failure_explanation(result: SummaryRunResult) -> tuple[str, str]:
             "程序不会自动重试或切换接口绕过拒绝。" + request_hint
         )
         return issue, cause
+    if "gateway_concurrency_limit" in result.reason_codes:
+        return (
+            "模型网关的账户并发额度已满。",
+            "串行请求仍被限流。等当前模型请求结束后可重新生成，程序会复用已保存的分段笔记。",
+        )
+    if "gateway_queue_full" in result.reason_codes:
+        return (
+            "模型网关的服务队列已满。",
+            "网关暂时无法接收生成请求。稍后重新生成时可复用已保存的分段笔记。",
+        )
     if "model_output_limit" in result.reason_codes:
         return (
             "模型生成达到输出长度上限。",

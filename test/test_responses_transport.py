@@ -200,6 +200,47 @@ def test_non_sse_gateway_response_stops_chunk_batch_before_retrying_every_chunk(
     assert len(requests) == 6
 
 
+def test_concurrency_limit_resumes_missing_chunks_serially(monkeypatch, tmp_path):
+    import re
+    import threading
+
+    first_batch = threading.Barrier(3, timeout=5)
+    lock = threading.Lock()
+    calls = []
+    notes_path = tmp_path / "notes.json"
+    ps._write_chunk_notes_cache(notes_path, ["", "cached note", "", "", "", ""], 6)
+
+    def create(**request):
+        prompt = request["input"][0]["content"]
+        idx = int(re.search(r"第 (\d+)/6 段", prompt).group(1))
+        with lock:
+            calls.append(idx)
+            initial = len(calls) <= 3
+        if initial:
+            first_batch.wait()
+            return Stream([SimpleNamespace(
+                type="response.failed",
+                response=SimpleNamespace(error=SimpleNamespace(code="gateway_concurrency_limit")),
+            )])
+        return Stream([
+            SimpleNamespace(type="response.output_text.delta", delta=f"note {idx}"),
+            SimpleNamespace(type="response.completed", response=SimpleNamespace(status="completed")),
+        ])
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    monkeypatch.setattr(ps, "_chunk_text", lambda *_: ["chunk"] * 6)
+    monkeypatch.setattr(ps, "_codex_summary_concurrency", lambda: 3)
+    monkeypatch.setattr(ps, "_codex_chat_attempts", lambda: 4)
+    monkeypatch.setattr(ps.time, "sleep", lambda *_: pytest.fail("must drain concurrent work before retrying"))
+
+    notes = ps._summarize_chunks_with_codex(client, "test-model", "paper", [], "中文", cache_path=notes_path)
+
+    assert set(calls[:3]) == {1, 3, 4}
+    assert calls[3:] == [1, 3, 4, 5, 6]
+    assert notes == ["note 1", "cached note", "note 3", "note 4", "note 5", "note 6"]
+    assert ps._load_chunk_notes_cache(notes_path, 6) == notes
+
+
 def test_responses_524_does_not_fall_back_to_nonstream_chat():
     response = httpx.Response(524, request=httpx.Request("POST", "https://example.test/v1/responses"))
     calls = []

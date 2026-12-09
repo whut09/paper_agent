@@ -1466,6 +1466,10 @@ def _summary_run_result(
             reason_codes.append(rejection_code)
         elif _is_model_configuration_error_text(lowered):
             reason_codes.append("model_configuration_error")
+        elif "gateway_concurrency_limit" in lowered:
+            reason_codes.append("gateway_concurrency_limit")
+        elif "gateway_queue_full" in lowered:
+            reason_codes.append("gateway_queue_full")
         elif "model_output_limit" in lowered:
             reason_codes.append("model_output_limit")
         elif "model_stream_failure" in lowered:
@@ -5893,13 +5897,14 @@ def _summarize_chunks_with_codex(
     chunks_by_idx = {idx: chunk for idx, chunk in pending_chunks}
     failed_chunks: dict[int, Exception] = {}
     terminal_error: tuple[int, Exception] | None = None
+    gateway_limited = False
     submitted_partials: set[str] = set(_partial_integration_keys(partial_records))
 
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="paper-summary") as executor:
         active: dict[object, tuple[str, object]] = {}
 
         def submit_ready_partials() -> None:
-            if terminal_error is not None or not partial_integrator:
+            if terminal_error is not None or gateway_limited or not partial_integrator:
                 return
             for spec in group_specs:
                 key = _partial_integration_key(spec["name"], spec["start"], spec["end"])
@@ -5917,7 +5922,7 @@ def _summarize_chunks_with_codex(
                 submitted_partials.add(key)
 
         def submit_more_chunks() -> None:
-            while terminal_error is None and pending_queue and len(active) < max_workers:
+            while terminal_error is None and not gateway_limited and pending_queue and len(active) < max_workers:
                 idx, chunk = pending_queue.pop(0)
                 active[executor.submit(summarize_one, idx, chunk)] = ("chunk", idx)
 
@@ -5936,6 +5941,8 @@ def _summarize_chunks_with_codex(
                         idx = _idx
                     except Exception as exc:
                         failed_chunks[idx] = exc
+                        if isinstance(exc, _GatewayConcurrencyLimitError):
+                            gateway_limited = True
                         if isinstance(exc, _ModelStreamProtocolError) or model_request_rejection_code(exc):
                             terminal_error = (idx, exc)
                         continue
@@ -5950,6 +5957,8 @@ def _summarize_chunks_with_codex(
                 try:
                     summary = future.result()
                 except Exception as exc:
+                    if isinstance(exc, _GatewayConcurrencyLimitError):
+                        gateway_limited = True
                     if isinstance(exc, _ModelStreamProtocolError) or model_request_rejection_code(exc):
                         terminal_error = (0, exc)
                     continue
@@ -5972,15 +5981,18 @@ def _summarize_chunks_with_codex(
         if isinstance(exc, _ModelStreamProtocolError):
             raise RuntimeError(f"半篇整合的模型流式响应未完成：{exc}") from exc
         raise RuntimeError(f"半篇整合被模型网关拒绝，已停止生成：{exc}") from exc
+    remaining_ids = sorted(set(failed_chunks) | {idx for idx, _ in pending_queue})
+    if gateway_limited:
+        logger.info("Gateway reported its concurrency limit; resuming %d pending chunks serially", len(remaining_ids))
     retry_errors: list[tuple[int, Exception]] = []
-    for idx in sorted(failed_chunks):
+    for idx in remaining_ids:
         if cancellation_check:
             cancellation_check()
         try:
             _idx, note = summarize_one(idx, chunks_by_idx[idx])
             idx = _idx
         except Exception as exc:
-            if isinstance(exc, _ModelStreamProtocolError) or model_request_rejection_code(exc):
+            if isinstance(exc, (_GatewayConcurrencyLimitError, _ModelStreamProtocolError)) or model_request_rejection_code(exc):
                 raise RuntimeError(_chunk_summary_error_message(idx, total, exc)) from exc
             retry_errors.append((idx, exc))
             continue
@@ -11234,6 +11246,10 @@ class _ModelStreamProtocolError(RuntimeError):
     pass
 
 
+class _GatewayConcurrencyLimitError(RuntimeError):
+    pass
+
+
 def _responses_stream_content(client: openai.OpenAI, request: dict) -> str:
     """Accept only a completed Responses stream, and close it on timeout."""
     messages = request["messages"]
@@ -11278,8 +11294,11 @@ def _responses_stream_content(client: openai.OpenAI, request: dict) -> str:
                         raise _ResponsesOutputLimitError(
                             "model_output_limit：Responses 达到 max_output_tokens，已丢弃不完整内容。"
                         )
-                    detail = getattr(event, "message", None) or getattr(response, "error", None) or incomplete
-                    error_code = getattr(event, "code", None) or ""
+                    response_error = getattr(response, "error", None)
+                    detail = getattr(event, "message", None) or response_error or incomplete
+                    error_code = getattr(event, "code", None) or getattr(response_error, "code", None) or ""
+                    if error_code == "gateway_concurrency_limit":
+                        raise _GatewayConcurrencyLimitError(f"{error_code}：{detail}")
                     raise RuntimeError(f"model_stream_failure：Responses 返回异常结束事件（{event_type}，{error_code}）：{detail}")
             raise RuntimeError("model_stream_failure：Responses 流式连接提前结束，未收到 response.completed，已丢弃不完整内容。")
         finally:
@@ -11478,6 +11497,8 @@ def _chat(
             if attempt + 1 >= max_attempts:
                 break
             time.sleep(_chat_retry_delay(attempt))
+        except _GatewayConcurrencyLimitError:
+            raise
         except _ResponsesOutputLimitError as exc:
             last_error = exc
             if not max_tokens or max_tokens >= 16384 or attempt + 1 >= max_attempts:
@@ -11490,6 +11511,9 @@ def _chat(
             last_error = exc
             if model_request_rejection_code(exc):
                 client._paper_terminal_rejection = exc
+                break
+            if exc.code == "gateway_concurrency_limit":
+                raise _GatewayConcurrencyLimitError(_model_stream_error_detail(exc, getattr(client, "api_key", ""))) from exc
             retry_limit = _openai_status_retry_limit(exc, max_attempts)
             if not _is_retryable_openai_status(exc) or attempt + 1 >= retry_limit:
                 break
@@ -11507,6 +11531,8 @@ def _chat(
         except (openai.APIError, RuntimeError, TimeoutError, httpx.HTTPError) as exc:
             if isinstance(exc, openai.APIError):
                 detail = _model_stream_error_detail(exc, getattr(client, "api_key", ""))
+                if exc.code == "gateway_concurrency_limit" and not model_request_rejection_code(exc):
+                    raise _GatewayConcurrencyLimitError(detail) from exc
                 error_type = _ModelStreamProtocolError if "non-sse response" in detail.lower() else RuntimeError
                 error = error_type(f"model_stream_failure：{detail}")
                 error.__cause__ = exc
