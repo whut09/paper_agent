@@ -2897,6 +2897,35 @@ def test_key_formula_markers_match_compact_chinese_references():
     assert body.count("[[ASSET:2]]") == 1
 
 
+def test_key_formula_markers_match_case_variant_asset_label():
+    assets = [
+        PaperAsset("formula", 6, Path("formula-2d.png"), "关键公式截图", text="(2d)"),
+    ]
+    summary = "### 关键公式\n如公式2d所示，负责提供深度线索。\n"
+
+    result = _ensure_key_formula_markers(summary, assets)
+
+    assert "如公式2d所示，负责提供深度线索。\n[[ASSET:1]]" in result
+    assert _asset_guard(result, assets).status == "passed"
+
+
+def test_asset_guard_classifies_formula_marker_gap_as_missing_marker_only():
+    assets = [
+        PaperAsset("formula", 6, Path("formula-2d.png"), "关键公式截图", text="(2d)"),
+    ]
+    summary = "### 关键公式\n如公式2d所示，负责提供深度线索。\n"
+
+    result = _asset_guard(summary, assets)
+
+    reason_codes = {finding.reason_code for finding in result.findings}
+    assert "missing_asset_marker" in reason_codes
+    assert "missing_critical_asset" not in reason_codes
+    assert any(
+        finding.asset_id == 1 and finding.reason_code == "missing_asset_marker"
+        for finding in result.findings
+    )
+
+
 def test_compiler_keeps_formula_markers_next_to_equation_references():
     assets = [
         PaperAsset("formula", 6, Path("formula-1.png"), "公式 1 截图"),

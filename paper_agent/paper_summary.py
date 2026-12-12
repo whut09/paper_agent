@@ -8903,10 +8903,15 @@ def _asset_guard(
     result_table_errors = _key_results_table_errors(summary, assets)
     errors.extend(result_table_errors)
     for reason in [*formula_errors, *result_table_errors]:
+        reason_code = (
+            "missing_asset_marker"
+            if "missing screenshot marker" in reason.lower()
+            else "missing_critical_asset"
+        )
         findings.append(
             _finding_from_legacy(
                 {
-                    "reason_code": "missing_critical_asset",
+                    "reason_code": reason_code,
                     "severity": "error",
                     "reason": reason,
                 },
@@ -8932,7 +8937,7 @@ def _referenced_formula_asset_errors(summary: str, assets: list[PaperAsset]) -> 
     if not numbers:
         return []
     available = {
-        _formula_asset_number(asset): index
+        _critical_asset_number(_formula_asset_number(asset)): index
         for index, asset in enumerate(assets, 1)
         if asset.kind == "formula" and _formula_asset_number(asset)
     }
@@ -8943,8 +8948,9 @@ def _referenced_formula_asset_errors(summary: str, assets: list[PaperAsset]) -> 
     }
     errors: list[str] = []
     for number in numbers:
-        label = f"公式{number}"
-        asset_id = available.get(number)
+        normalized = _critical_asset_number(number)
+        label = f"公式{normalized or number}"
+        asset_id = available.get(normalized)
         if asset_id is None:
             errors.append(f"referenced critical asset {label} is missing from asset manifest")
         elif asset_id not in used_ids:
@@ -12637,7 +12643,7 @@ def _ensure_key_formula_markers(
     for asset_id, asset in enumerate(assets, 1):
         if asset.kind != "formula" or asset_id in excluded:
             continue
-        number = _formula_asset_number(asset)
+        number = _critical_asset_number(_formula_asset_number(asset))
         if not number:
             continue
         formula_ids_by_number.setdefault(number, asset_id)
