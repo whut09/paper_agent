@@ -3603,6 +3603,29 @@ def test_table_rect_tightens_to_detected_horizontal_borders():
     assert tightened.x1 == 560
 
 
+def test_table_rect_keeps_text_line_crossing_bottom_border():
+    class FakePage:
+        rect = fitz.Rect(0, 0, 612, 792)
+
+        def get_drawings(self):
+            return [
+                {"rect": fitz.Rect(300, 110, 560, 111)},
+                {"rect": fitz.Rect(300, 190, 560, 191)},
+            ]
+
+        def get_text(self, mode):
+            return {
+                "blocks": [
+                    {"lines": [{"bbox": (300, 200, 560, 215)}]},
+                    {"lines": [{"bbox": (300, 240, 560, 255)}]},
+                ]
+            }
+
+    tightened = _tighten_table_rect_to_borders(FakePage(), fitz.Rect(40, 100, 570, 205))
+
+    assert tightened.y1 == 216
+
+
 def test_right_column_table_caption_does_not_absorb_left_column_body_text():
     class FakePage:
         rect = fitz.Rect(0, 0, 612, 792)

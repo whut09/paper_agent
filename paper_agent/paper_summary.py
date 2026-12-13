@@ -4122,6 +4122,25 @@ def _tighten_table_rect_to_borders(page: fitz.Page, rect: fitz.Rect) -> fitz.Rec
     )
     if tightened.is_empty or tightened.width < 60 or tightened.height < 20:
         return rect
+    try:
+        text_blocks = page.get_text("dict").get("blocks", [])
+    except Exception:
+        return tightened
+    # A footnote can start above the table's bottom border and continue below
+    # it.  Cutting at the border would leave half glyphs on the crop edge, so
+    # keep the whole line instead of silently truncating it.
+    crossing = [
+        fitz.Rect(line["bbox"])
+        for block in text_blocks
+        for line in block.get("lines", [])
+        if line.get("bbox")
+        and fitz.Rect(line["bbox"]).y0 < tightened.y1 <= fitz.Rect(line["bbox"]).y1
+        and _horizontal_overlap_fraction(
+            fitz.Rect(line["bbox"]), tightened.x0 - 2, tightened.x1 + 2
+        ) > 0.25
+    ]
+    if crossing:
+        tightened.y1 = min(page.rect.y1, max(line.y1 for line in crossing) + 1.0)
     return tightened
 
 
