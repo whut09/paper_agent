@@ -1,0 +1,88 @@
+import threading
+
+from paper_agent.gui import PaperQueue
+from paper_agent.schemas.qa import SummaryRunResult
+
+
+def test_queue_enqueue_validates_and_deduplicates():
+    controller = PaperQueue()
+
+    accepted, rejected = controller.enqueue(
+        "https://example.org/2601.00001.pdf\nnot-a-url\nhttps://example.org/2601.00001.pdf"
+    )
+
+    assert accepted == ["https://example.org/2601.00001.pdf"]
+    assert len(rejected) == 2
+    assert "已在队列中" in rejected[1]
+
+
+def test_queue_downloads_overlap_with_summary_and_reports_both_outcomes(tmp_path):
+    controller = PaperQueue(download_workers=2, summary_workers=1)
+    summary_started = threading.Event()
+    second_download_started = threading.Event()
+    release_summary = threading.Event()
+
+    def downloader(item, options):
+        if str(item["url"]).endswith("2.pdf"):
+            assert summary_started.wait(5)
+            second_download_started.set()
+        return tmp_path / f"{item['name']}.pdf"
+
+    def summarizer(item, options):
+        if str(item["url"]).endswith("1.pdf"):
+            summary_started.set()
+            assert release_summary.wait(5)
+            docx = tmp_path / "result.docx"
+            docx.write_bytes(b"docx")
+            return SummaryRunResult(
+                status="success", message="ok", downloadable=True, docx_path=docx
+            )
+        return SummaryRunResult(status="failed", message="boom", downloadable=False)
+
+    controller.downloader = downloader
+    controller.summarizer = summarizer
+    controller.enqueue(
+        [
+            "https://example.org/2601.00001.pdf",
+            "https://example.org/2601.00002.pdf",
+        ]
+    )
+
+    assert controller.start({})
+    assert second_download_started.wait(5)
+    assert not controller.wait(0.1)
+
+    release_summary.set()
+    assert controller.wait(10)
+
+    rendered = controller.render()
+    assert "生成成功（1）" in rendered
+    assert "生成失败（1）" in rendered
+    assert "boom" in rendered
+    assert controller.success_files() == [str(tmp_path / "result.docx")]
+
+
+def test_queue_stop_marks_pending_items_cancelled(tmp_path):
+    controller = PaperQueue(download_workers=1, summary_workers=1)
+    release_download = threading.Event()
+
+    def downloader(item, options):
+        assert release_download.wait(5)
+        return tmp_path / f"{item['name']}.pdf"
+
+    controller.downloader = downloader
+    controller.enqueue(
+        [
+            "https://example.org/2601.00001.pdf",
+            "https://example.org/2601.00002.pdf",
+        ]
+    )
+    assert controller.start({})
+
+    controller.stop()
+    release_download.set()
+    assert controller.wait(10)
+
+    statuses = {item["status"] for item in controller.items}
+    assert statuses == {"cancelled"}
+    assert "已停止（2）" in controller.render()
