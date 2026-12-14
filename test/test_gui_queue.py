@@ -123,3 +123,47 @@ def test_queue_picks_up_link_added_while_running(tmp_path):
     assert controller.wait(10)
     statuses = {item["status"] for item in controller.items}
     assert statuses == {"success"}
+
+
+def test_queue_publishes_finished_result_for_original_preview_view(tmp_path):
+    controller = PaperQueue(download_workers=1, summary_workers=1)
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"pdf")
+    docx = tmp_path / "paper.docx"
+    docx.write_bytes(b"docx")
+
+    def downloader(item, options):
+        return pdf
+
+    def summarizer(item, options):
+        return SummaryRunResult(
+            status="success", message="ok", downloadable=True, docx_path=docx
+        )
+
+    controller.downloader = downloader
+    controller.summarizer = summarizer
+    controller.enqueue(["https://example.org/2601.00003.pdf"])
+    assert controller.start({})
+    assert controller.wait(10)
+
+    finished = controller.take_result()
+    assert finished["result"].docx_path == docx
+    assert finished["pdf"] == str(pdf)
+    assert controller.take_result() is None
+
+
+def test_queue_refresh_keeps_result_view_unchanged_without_finished_result():
+    import gradio as gr
+
+    from paper_agent.gui import _paper_queue_for, queue_refresh
+
+    session = "preview-state-test"
+    updates = queue_refresh(session, {"session_id": None})
+
+    assert len(updates) == 7
+    assert all(update == gr.update() for update in updates[:6])
+    assert "队列状态" in updates[6]
+    assert _paper_queue_for(session).take_result() is None
+
+    active_updates = queue_refresh(session, {"session_id": "active"})
+    assert all(update == gr.update() for update in active_updates[:6])

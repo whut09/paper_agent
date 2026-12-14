@@ -902,6 +902,7 @@ class PaperQueue:
         self._lock = threading.RLock()
         self._download_tasks: queue_lib.Queue[str] = queue_lib.Queue()
         self._summary_tasks: queue_lib.Queue[str] = queue_lib.Queue()
+        self._result_queue: queue_lib.Queue[dict[str, object]] = queue_lib.Queue()
         self._stop = threading.Event()
         self._item_cancel: dict[str, threading.Event] = {}
         self._download_pending: set[str] = set()
@@ -1025,6 +1026,8 @@ class PaperQueue:
                 self._download_tasks.get_nowait()
             while not self._summary_tasks.empty():
                 self._summary_tasks.get_nowait()
+            while not self._result_queue.empty():
+                self._result_queue.get_nowait()
             for item in self.items:
                 if item["status"] in {"pending", "downloading", "downloaded", "summarizing"}:
                     item["status"] = "cancelled"
@@ -1045,6 +1048,8 @@ class PaperQueue:
                 self._download_tasks.get_nowait()
             while not self._summary_tasks.empty():
                 self._summary_tasks.get_nowait()
+            while not self._result_queue.empty():
+                self._result_queue.get_nowait()
             return True
 
     def _pipeline_busy(self) -> bool:
@@ -1072,6 +1077,23 @@ class PaperQueue:
         with self._lock:
             paths = [str(item["docx"]) for item in self.items if item["status"] == "success" and item["docx"]]
         return [path for path in paths if Path(path).exists()]
+
+    def take_result(self) -> dict[str, object] | None:
+        """Return one freshly finished item so the GUI can restore its result view."""
+        try:
+            return self._result_queue.get_nowait()
+        except queue_lib.Empty:
+            return None
+
+    def _publish_result(self, item: dict[str, object], result: SummaryRunResult) -> None:
+        with self._lock:
+            item["result"] = result
+            self._result_queue.put(
+                {
+                    "result": result,
+                    "pdf": str(item.get("pdf") or ""),
+                }
+            )
 
     def render(self) -> str:
         with self._lock:
@@ -1151,7 +1173,16 @@ class PaperQueue:
                     if self._stop.is_set() or generation != self._generation:
                         continue
                     logger.exception("Queued paper download failed for %s", item["url"])
+                    reason_code = "network_timeout" if is_recoverable_error(exc) else "download_failure"
+                    failure = SummaryRunResult(
+                        status="timeout" if reason_code == "network_timeout" else "failed",
+                        message=str(exc),
+                        current_stage="Download",
+                        reason_codes=[reason_code],
+                        downloadable=False,
+                    )
                     self._set_item(item, "failed", f"下载失败：{exc}")
+                    self._publish_result(item, failure)
             finally:
                 self._download_tasks.task_done()
 
@@ -1189,9 +1220,17 @@ class PaperQueue:
                             "生成成功",
                             docx=str(result.docx_path),
                         )
+                        self._publish_result(item, result)
                     else:
                         message = getattr(result, "message", "未知错误") if result is not None else "未知错误"
+                        failure = result or SummaryRunResult(
+                            status="failed",
+                            message=message,
+                            current_stage="Workflow",
+                            downloadable=False,
+                        )
                         self._set_item(item, "failed", f"生成失败：{message}")
+                        self._publish_result(item, failure)
                 except CancelledError:
                     if self._stop.is_set() or generation != self._generation:
                         continue
@@ -1200,7 +1239,15 @@ class PaperQueue:
                     if self._stop.is_set() or generation != self._generation:
                         continue
                     logger.exception("Queued paper summary failed for %s", item["url"])
+                    failure = SummaryRunResult(
+                        status="failed",
+                        message=f"{type(exc).__name__}: {exc}",
+                        current_stage="Workflow",
+                        reason_codes=["workflow_failure"],
+                        downloadable=False,
+                    )
                     self._set_item(item, "failed", f"生成失败：{exc}")
+                    self._publish_result(item, failure)
             finally:
                 self._summary_tasks.task_done()
 
@@ -1455,16 +1502,9 @@ def _selected_pages(page_range: str, page_input: str) -> list[int] | None:
     return selected
 
 
-def _hide_summary_view_response() -> tuple:
-    """Hide the single-paper result area while the queue panel shows progress."""
-    return (
-        gr.update(value=None, visible=False),
-        gr.update(visible=False),
-        gr.update(value="", visible=False),
-        gr.update(visible=False),
-        gr.update(value="", visible=False),
-        gr.update(value=None, visible=False),
-    )
+def _queue_submit_response() -> tuple:
+    """Keep the original single-paper view state untouched when a link is queued."""
+    return tuple(gr.update() for _ in range(6))
 
 
 def _submit_links_to_queue(
@@ -1501,7 +1541,7 @@ def _submit_links_to_queue(
             },
         }
     )
-    return _hide_summary_view_response()
+    return _queue_submit_response()
 
 
 def summarize_file(
@@ -1653,8 +1693,17 @@ def queue_session_init() -> str:
     return uuid.uuid4().hex
 
 
-def queue_refresh(session_id: str) -> str:
-    return _paper_queue_for(session_id).render()
+def queue_refresh(session_id: str, state: dict | None) -> tuple:
+    controller = _paper_queue_for(session_id)
+    if state and state.get("session_id") is not None:
+        return (*_queue_submit_response(), controller.render())
+    finished = controller.take_result()
+    result_updates = (
+        _summary_callback_response(finished["result"], finished["pdf"])
+        if finished is not None
+        else _queue_submit_response()
+    )
+    return (*result_updates, controller.render())
 
 
 def queue_stop(session_id: str) -> str:
@@ -1925,8 +1974,16 @@ with gr.Blocks(
     queue_timer = gr.Timer(1.0)
     queue_timer.tick(
         queue_refresh,
-        inputs=[queue_session],
-        outputs=[queue_status],
+        inputs=[queue_session, state],
+        outputs=[
+            output_file_mono,
+            preview,
+            output_title,
+            preview_hint,
+            diagnostic_status,
+            diagnostic_files,
+            queue_status,
+        ],
     )
 
 
