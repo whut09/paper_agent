@@ -900,12 +900,14 @@ class PaperQueue:
     ) -> None:
         self.items: list[dict[str, object]] = []
         self._lock = threading.RLock()
-        self._download_tasks: queue_lib.Queue[str | None] = queue_lib.Queue()
-        self._summary_tasks: queue_lib.Queue[str | None] = queue_lib.Queue()
+        self._download_tasks: queue_lib.Queue[str] = queue_lib.Queue()
+        self._summary_tasks: queue_lib.Queue[str] = queue_lib.Queue()
         self._stop = threading.Event()
-        self._download_done = threading.Event()
         self._item_cancel: dict[str, threading.Event] = {}
-        self._monitor: threading.Thread | None = None
+        self._download_pending: set[str] = set()
+        self._threads: list[tuple[int, threading.Thread]] = []
+        self._generation = 0
+        self.options: dict[str, object] = {}
         self._running = False
         self.download_workers = max(1, int(download_workers or _get_config_int("PAPER_QUEUE_DOWNLOAD_WORKERS", 4)))
         self.summary_workers = max(1, int(summary_workers or _get_config_int("PAPER_QUEUE_SUMMARY_WORKERS", 1)))
@@ -955,87 +957,116 @@ class PaperQueue:
         return accepted, rejected
 
     def start(self, options: dict[str, object]) -> bool:
+        """Start workers if needed and dispatch any newly queued links.
+
+        Workers stay alive between submissions so a link added while another
+        paper is being processed is picked up by the existing pipeline.
+        """
         with self._lock:
-            if self._running:
+            self.options = dict(options)
+            active_threads = [
+                thread
+                for generation, thread in self._threads
+                if generation == self._generation and thread.is_alive()
+            ]
+            pending = [
+                item
+                for item in self.items
+                if item["status"] == "pending"
+                and str(item["id"]) not in self._download_pending
+            ]
+            if not pending and active_threads:
                 return False
-            pending = [item for item in self.items if item["status"] == "pending"]
-            if not pending:
-                return False
-            self._running = True
-            self._stop.clear()
-            self._download_done.clear()
-            while not self._download_tasks.empty():
-                self._download_tasks.get_nowait()
-            while not self._summary_tasks.empty():
-                self._summary_tasks.get_nowait()
-            for item in pending:
-                self._download_tasks.put(str(item["id"]))
-            for _ in range(self.download_workers):
-                self._download_tasks.put(None)
+            if not active_threads:
+                self._stop.clear()
+                self._generation += 1
+                generation = self._generation
+                workers = [
+                    threading.Thread(
+                        target=self._download_loop,
+                        args=(generation,),
+                        daemon=True,
+                        name="paper-queue-download",
+                    )
+                    for _ in range(self.download_workers)
+                ]
+                workers.extend(
+                    threading.Thread(
+                        target=self._summary_loop,
+                        args=(generation,),
+                        daemon=True,
+                        name="paper-queue-summary",
+                    )
+                    for _ in range(self.summary_workers)
+                )
+                self._threads = [(generation, thread) for thread in workers]
+                self._running = True
+                for thread in workers:
+                    thread.start()
             active_ids = {
                 str(item["id"])
                 for item in self.items
                 if item["status"] in {"pending", "downloading", "downloaded", "summarizing"}
             }
-            self._item_cancel = {item_id: threading.Event() for item_id in active_ids}
-
-        download_threads = [
-            threading.Thread(
-                target=self._download_loop,
-                args=(options,),
-                daemon=True,
-                name="paper-queue-download",
-            )
-            for _ in range(self.download_workers)
-        ]
-        summary_threads = [
-            threading.Thread(
-                target=self._summary_loop,
-                args=(options,),
-                daemon=True,
-                name="paper-queue-summary",
-            )
-            for _ in range(self.summary_workers)
-        ]
-        for thread in [*download_threads, *summary_threads]:
-            thread.start()
-        self._monitor = threading.Thread(
-            target=self._monitor_loop,
-            args=(download_threads, summary_threads),
-            daemon=True,
-            name="paper-queue-monitor",
-        )
-        self._monitor.start()
-        return True
+            for item_id in active_ids:
+                self._item_cancel.setdefault(item_id, threading.Event())
+            for item in pending:
+                item_id = str(item["id"])
+                self._download_pending.add(item_id)
+                self._download_tasks.put(item_id)
+            return bool(pending)
 
     def stop(self) -> None:
         self._stop.set()
-        for event in self._item_cancel.values():
-            event.set()
         with self._lock:
+            events = list(self._item_cancel.values())
+            self._download_pending.clear()
+            while not self._download_tasks.empty():
+                self._download_tasks.get_nowait()
+            while not self._summary_tasks.empty():
+                self._summary_tasks.get_nowait()
             for item in self.items:
                 if item["status"] in {"pending", "downloading", "downloaded", "summarizing"}:
                     item["status"] = "cancelled"
                     item["detail"] = "已停止"
+            self._generation += 1
+            self._running = False
+        for event in events:
+            event.set()
 
     def clear(self) -> bool:
         with self._lock:
-            if self._running:
+            if self._pipeline_busy():
                 return False
             self.items.clear()
             self._item_cancel.clear()
+            self._download_pending.clear()
             while not self._download_tasks.empty():
                 self._download_tasks.get_nowait()
             while not self._summary_tasks.empty():
                 self._summary_tasks.get_nowait()
             return True
 
+    def _pipeline_busy(self) -> bool:
+        with self._lock:
+            active = any(
+                item["status"] in {"pending", "downloading", "downloaded", "summarizing"}
+                for item in self.items
+            )
+            return (
+                active
+                or bool(self._download_pending)
+                or not self._download_tasks.empty()
+                or not self._summary_tasks.empty()
+            )
+
     def wait(self, timeout: float | None = None) -> bool:
-        monitor = self._monitor
-        if monitor is None:
-            return not self._running
-        monitor.join(timeout)
-        return not self._running
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self._pipeline_busy():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
 
     def success_files(self) -> list[str]:
         with self._lock:
@@ -1092,46 +1123,60 @@ class PaperQueue:
         with self._lock:
             return next((item for item in self.items if item["id"] == item_id), None)
 
-    def _download_loop(self, options: dict[str, object]) -> None:
-        while not self._stop.is_set():
+    def _options_snapshot(self) -> dict[str, object]:
+        with self._lock:
+            return dict(self.options)
+
+    def _download_loop(self, generation: int) -> None:
+        while not self._stop.is_set() and generation == self._generation:
             try:
                 item_id = self._download_tasks.get(timeout=0.2)
             except queue_lib.Empty:
                 continue
-            if item_id is None:
-                self._download_tasks.task_done()
-                return
             try:
+                with self._lock:
+                    self._download_pending.discard(item_id)
                 item = self._find_item(item_id)
-                if item is not None and item["status"] == "pending":
-                    self._set_item(item, "downloading", "正在下载")
-                    try:
-                        path = self.downloader(item, options)
-                        self._set_item(item, "downloaded", "等待翻译", pdf=str(path))
-                        self._summary_tasks.put(item_id)
-                    except Exception as exc:
-                        logger.exception("Queued paper download failed for %s", item["url"])
-                        self._set_item(item, "failed", f"下载失败：{exc}")
+                if item is None or item["status"] != "pending":
+                    continue
+                self._set_item(item, "downloading", "正在下载")
+                options = self._options_snapshot()
+                try:
+                    path = self.downloader(item, options)
+                    if self._stop.is_set() or generation != self._generation:
+                        continue
+                    self._set_item(item, "downloaded", "等待翻译", pdf=str(path))
+                    self._summary_tasks.put(item_id)
+                except Exception as exc:
+                    if self._stop.is_set() or generation != self._generation:
+                        continue
+                    logger.exception("Queued paper download failed for %s", item["url"])
+                    self._set_item(item, "failed", f"下载失败：{exc}")
             finally:
                 self._download_tasks.task_done()
 
-    def _summary_loop(self, options: dict[str, object]) -> None:
-        while True:
+    def _summary_loop(self, generation: int) -> None:
+        active_statuses = {"downloading", "downloaded", "summarizing"}
+        while not self._stop.is_set() and generation == self._generation:
             try:
                 item_id = self._summary_tasks.get(timeout=0.2)
             except queue_lib.Empty:
-                if self._download_done.is_set() and self._summary_tasks.empty():
-                    return
                 continue
-            if item_id is None:
-                return
             try:
                 item = self._find_item(item_id)
-                if item is None or self._stop.is_set():
+                if (
+                    item is None
+                    or item["status"] not in active_statuses
+                    or self._stop.is_set()
+                    or generation != self._generation
+                ):
                     continue
                 self._set_item(item, "summarizing", "正在翻译")
+                options = self._options_snapshot()
                 try:
                     result = self.summarizer(item, options)
+                    if self._stop.is_set() or generation != self._generation:
+                        continue
                     if (
                         result is not None
                         and result.status in {"success", "warning"}
@@ -1148,27 +1193,16 @@ class PaperQueue:
                         message = getattr(result, "message", "未知错误") if result is not None else "未知错误"
                         self._set_item(item, "failed", f"生成失败：{message}")
                 except CancelledError:
+                    if self._stop.is_set() or generation != self._generation:
+                        continue
                     self._set_item(item, "cancelled", "已停止")
                 except Exception as exc:
+                    if self._stop.is_set() or generation != self._generation:
+                        continue
                     logger.exception("Queued paper summary failed for %s", item["url"])
                     self._set_item(item, "failed", f"生成失败：{exc}")
             finally:
                 self._summary_tasks.task_done()
-
-    def _monitor_loop(
-        self,
-        download_threads: list[threading.Thread],
-        summary_threads: list[threading.Thread],
-    ) -> None:
-        for thread in download_threads:
-            thread.join()
-        self._download_done.set()
-        for _ in summary_threads:
-            self._summary_tasks.put(None)
-        for thread in summary_threads:
-            thread.join()
-        with self._lock:
-            self._running = False
 
     def _download_one(self, item: dict[str, object], options: dict[str, object]) -> Path:
         target = Path("paper_agent_files") / "queue-downloads" / str(item["name"])
@@ -1221,20 +1255,13 @@ def _start_summary_session(state: dict) -> tuple[uuid.UUID, threading.Event]:
     return session_id, cancellation_event
 
 
-def stop_summary_file(state: dict) -> None:
-    """
-    This function stops the summary process.
-
-    Inputs:
-        - state: The state of the summary process
-
-    Returns:- None
-    """
+def stop_summary_file(state: dict, queue_session: str | None = None) -> str | None:
+    """Stop the active single summary and the URL queue when linked."""
     session_id = state.get("session_id")
-    if session_id is None:
-        return
-    _cancel_summary_session(session_id)
-    state["session_id"] = None
+    if session_id is not None:
+        _cancel_summary_session(session_id)
+        state["session_id"] = None
+    return queue_stop(queue_session) if queue_session else None
 
 
 def _format_summary_diagnostics(result: SummaryRunResult) -> str:
@@ -1428,6 +1455,55 @@ def _selected_pages(page_range: str, page_input: str) -> list[int] | None:
     return selected
 
 
+def _hide_summary_view_response() -> tuple:
+    """Hide the single-paper result area while the queue panel shows progress."""
+    return (
+        gr.update(value=None, visible=False),
+        gr.update(visible=False),
+        gr.update(value="", visible=False),
+        gr.update(visible=False),
+        gr.update(value="", visible=False),
+        gr.update(value=None, visible=False),
+    )
+
+
+def _submit_links_to_queue(
+    link_input: str,
+    page_range: str,
+    page_input: str,
+    max_assets: object,
+    recaptcha_response: str,
+    queue_session: str,
+) -> tuple:
+    if flag_demo and not verify_recaptcha(recaptcha_response):
+        raise gr.Error("reCAPTCHA fail")
+    controller = _paper_queue_for(queue_session)
+    accepted, rejected = controller.enqueue(link_input)
+    if rejected:
+        raise gr.Error("；".join(rejected))
+    try:
+        selected_page = _selected_pages(page_range, page_input)
+        max_assets_value = int(max_assets)
+    except (TypeError, ValueError):
+        selected_page = None
+        max_assets_value = DEFAULT_MAX_ASSETS
+    controller.start(
+        {
+            "pages": selected_page,
+            "max_assets": max_assets_value,
+            "codex_envs": {
+                "CODEX_BASE_URL": get_config_or_env("CODEX_BASE_URL"),
+                "CODEX_API_KEY": get_config_or_env("CODEX_API_KEY"),
+                "CODEX_MODEL": get_config_or_env("CODEX_MODEL"),
+                "CODEX_USE_PROXY": get_config_or_env("CODEX_USE_PROXY"),
+                "CODEX_PROXY": get_config_or_env("CODEX_PROXY"),
+                "CODEX_WIRE_API": get_config_or_env("CODEX_WIRE_API"),
+            },
+        }
+    )
+    return _hide_summary_view_response()
+
+
 def summarize_file(
     file_type,
     file_input,
@@ -1437,8 +1513,18 @@ def summarize_file(
     max_assets,
     recaptcha_response,
     state,
+    queue_session: str | None = None,
     progress=gr.Progress(),
 ):
+    if file_type != "File" and queue_session is not None:
+        return _submit_links_to_queue(
+            link_input,
+            page_range,
+            page_input,
+            max_assets,
+            recaptcha_response,
+            queue_session,
+        )
     session_id, cancellation_event = _start_summary_session(state)
     file_path = None
     summary_result: SummaryRunResult | None = None
@@ -1567,63 +1653,14 @@ def queue_session_init() -> str:
     return uuid.uuid4().hex
 
 
-def queue_add(session_id: str, urls: str) -> str:
-    controller = _paper_queue_for(session_id)
-    _accepted, rejected = controller.enqueue(urls)
-    if rejected:
-        raise gr.Error("；".join(rejected))
-    return controller.render()
-
-
-def queue_start(
-    session_id: str,
-    page_range: str,
-    page_input: str,
-    max_assets: object,
-    recaptcha_response: str,
-) -> str:
-    if flag_demo and not verify_recaptcha(recaptcha_response):
-        raise gr.Error("reCAPTCHA fail")
-    controller = _paper_queue_for(session_id)
-    try:
-        selected_page = _selected_pages(page_range, page_input)
-        max_assets_value = int(max_assets)
-    except (TypeError, ValueError):
-        max_assets_value = DEFAULT_MAX_ASSETS
-        selected_page = None
-    options = {
-        "pages": selected_page,
-        "max_assets": max_assets_value,
-        "codex_envs": {
-            "CODEX_BASE_URL": get_config_or_env("CODEX_BASE_URL"),
-            "CODEX_API_KEY": get_config_or_env("CODEX_API_KEY"),
-            "CODEX_MODEL": get_config_or_env("CODEX_MODEL"),
-            "CODEX_USE_PROXY": get_config_or_env("CODEX_USE_PROXY"),
-            "CODEX_PROXY": get_config_or_env("CODEX_PROXY"),
-            "CODEX_WIRE_API": get_config_or_env("CODEX_WIRE_API"),
-        },
-    }
-    if not controller.start(options):
-        raise gr.Error("队列为空或正在运行")
-    return controller.render()
-
-
-def queue_refresh(session_id: str) -> tuple[str, list[str]]:
-    controller = _paper_queue_for(session_id)
-    return controller.render(), controller.success_files()
+def queue_refresh(session_id: str) -> str:
+    return _paper_queue_for(session_id).render()
 
 
 def queue_stop(session_id: str) -> str:
     controller = _paper_queue_for(session_id)
     controller.stop()
     return controller.render()
-
-
-def queue_clear(session_id: str) -> tuple[str, list[str]]:
-    controller = _paper_queue_for(session_id)
-    if not controller.clear():
-        raise gr.Error("队列正在运行，请先停止")
-    return controller.render(), []
 
 
 custom_blue = gr.themes.Color(
@@ -1770,28 +1807,13 @@ with gr.Blocks(
             with gr.Row():
                 summary_btn = gr.Button("生成论文总结", variant="primary")
                 cancellation_btn = gr.Button("取消", variant="secondary")
-            with gr.Accordion("批量任务队列（下载与翻译并行）", open=False):
-                gr.Markdown("每行填入一个论文 PDF 链接，加入队列后点击“开始队列”。下载与翻译分阶段并行执行。")
-                queue_urls = gr.Textbox(
-                    label="论文链接（每行一个）",
-                    lines=3,
-                    placeholder="https://arxiv.org/pdf/2601.00001",
-                )
-                with gr.Row():
-                    queue_add_btn = gr.Button("加入队列")
-                    queue_start_btn = gr.Button("开始队列", variant="primary")
-                    queue_stop_btn = gr.Button("停止队列", variant="secondary")
-                    queue_clear_btn = gr.Button("清空队列", variant="secondary")
-                queue_status = gr.Markdown("队列为空。")
-                queue_files = gr.File(
-                    label="成功生成的 Word 文档",
-                    file_count="multiple",
-                    interactive=False,
-                )
+            queue_status = gr.Markdown("队列为空。")
             gr.Markdown("""
 ### ⚠️ 使用说明：
 - 总结会调用 config.json 中的 CODEX_BASE_URL、CODEX_API_KEY、CODEX_MODEL
 - 程序会从 PDF 中抽取正文，并将识别到的图、表和关键公式截图直接写入 Word 文档
+- 链接模式下点击生成会立即开始下载和翻译；忙时自动排队，队列区显示成功和失败清单
+- 点击“取消”会同时停止本页单篇总结和本页队列任务，其他页面互不影响
 - 同一页面重复点击生成只会取消本页旧任务，其他页面的任务互不影响
 - 如遇到 API 频率限制，系统会自动重试（最多5次，间隔递增）
 - 总结完成后可下载 docx 文档
@@ -1850,6 +1872,8 @@ with gr.Blocks(
     )
 
     state = gr.State({"session_id": None})
+    queue_session = gr.State("")
+    demo.load(queue_session_init, outputs=[queue_session])
 
     reset_summary_event = summary_btn.click(
         _reset_summary_view,
@@ -1876,6 +1900,7 @@ with gr.Blocks(
             max_assets,
             recaptcha_response,
             state,
+            queue_session,
         ],
         outputs=[
             output_file_mono,
@@ -1892,42 +1917,16 @@ with gr.Blocks(
 
     cancellation_btn.click(
         stop_summary_file,
-        inputs=[state],
+        inputs=[state, queue_session],
         queue=False,
         cancels=[summary_event],
     )
 
-    queue_session = gr.State("")
-    demo.load(queue_session_init, outputs=[queue_session])
-    queue_add_btn.click(
-        queue_add,
-        inputs=[queue_session, queue_urls],
-        outputs=[queue_status],
-        queue=False,
-    )
-    queue_start_btn.click(
-        queue_start,
-        inputs=[queue_session, page_range, page_input, max_assets, recaptcha_response],
-        outputs=[queue_status],
-        queue=False,
-    )
-    queue_stop_btn.click(
-        queue_stop,
-        inputs=[queue_session],
-        outputs=[queue_status],
-        queue=False,
-    )
-    queue_clear_btn.click(
-        queue_clear,
-        inputs=[queue_session],
-        outputs=[queue_status, queue_files],
-        queue=False,
-    )
     queue_timer = gr.Timer(1.0)
     queue_timer.tick(
         queue_refresh,
         inputs=[queue_session],
-        outputs=[queue_status, queue_files],
+        outputs=[queue_status],
     )
 
 

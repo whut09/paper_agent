@@ -86,3 +86,40 @@ def test_queue_stop_marks_pending_items_cancelled(tmp_path):
     statuses = {item["status"] for item in controller.items}
     assert statuses == {"cancelled"}
     assert "已停止（2）" in controller.render()
+
+
+def test_queue_picks_up_link_added_while_running(tmp_path):
+    controller = PaperQueue(download_workers=1, summary_workers=1)
+    first_download_started = threading.Event()
+    second_download_started = threading.Event()
+    release_first_download = threading.Event()
+
+    def downloader(item, options):
+        if str(item["url"]).endswith("1.pdf"):
+            first_download_started.set()
+            assert release_first_download.wait(5)
+        else:
+            second_download_started.set()
+        return tmp_path / f"{item['name']}.pdf"
+
+    def summarizer(item, options):
+        docx = tmp_path / f"{item['name']}.docx"
+        docx.write_bytes(b"docx")
+        return SummaryRunResult(
+            status="success", message="ok", downloadable=True, docx_path=docx
+        )
+
+    controller.downloader = downloader
+    controller.summarizer = summarizer
+    controller.enqueue(["https://example.org/2601.00001.pdf"])
+    assert controller.start({})
+    assert first_download_started.wait(5)
+
+    controller.enqueue(["https://example.org/2601.00002.pdf"])
+    assert controller.start({})
+    release_first_download.set()
+
+    assert second_download_started.wait(5)
+    assert controller.wait(10)
+    statuses = {item["status"] for item in controller.items}
+    assert statuses == {"success"}
