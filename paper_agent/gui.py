@@ -1,4 +1,5 @@
 import cgi
+import json
 import os
 import queue as queue_lib
 import re
@@ -57,6 +58,32 @@ def _configure_gui_file_logging() -> None:
 
 
 _configure_gui_file_logging()
+
+
+def _read_json_config(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        logger.exception("Could not load %s", path)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _load_gui_config() -> None:
+    """Merge project config into memory without changing ConfigManager's file path."""
+    project_root = Path(__file__).resolve().parent.parent
+    merged = _read_json_config(project_root / "config.json")
+    local_data = _read_json_config(project_root / "config.local.json")
+    merged.update(
+        {key: value for key, value in local_data.items() if value not in (None, "")}
+    )
+    ConfigManager.all().update(merged)
+
+
+_load_gui_config()
 
 # The following variable associate strings with page ranges
 page_map = {
@@ -1272,6 +1299,7 @@ class PaperQueue:
 
 _paper_queues: dict[str, PaperQueue] = {}
 _paper_queues_lock = threading.RLock()
+_queue_render_cache: dict[str, str] = {}
 
 
 def _paper_queue_for(session_id: object) -> PaperQueue:
@@ -1693,17 +1721,27 @@ def queue_session_init() -> str:
     return uuid.uuid4().hex
 
 
+def _queue_status_update(session_id: str, rendered: str):
+    """Avoid repainting the Markdown panel when its text did not change."""
+    with _paper_queues_lock:
+        if _queue_render_cache.get(session_id) == rendered:
+            return gr.update()
+        _queue_render_cache[session_id] = rendered
+    return gr.update(value=rendered)
+
+
 def queue_refresh(session_id: str, state: dict | None) -> tuple:
     controller = _paper_queue_for(session_id)
+    rendered = controller.render()
     if state and state.get("session_id") is not None:
-        return (*_queue_submit_response(), controller.render())
+        return (*_queue_submit_response(), _queue_status_update(session_id, rendered))
     finished = controller.take_result()
     result_updates = (
         _summary_callback_response(finished["result"], finished["pdf"])
         if finished is not None
         else _queue_submit_response()
     )
-    return (*result_updates, controller.render())
+    return (*result_updates, _queue_status_update(session_id, rendered))
 
 
 def queue_stop(session_id: str) -> str:

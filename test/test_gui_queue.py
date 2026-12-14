@@ -1,6 +1,6 @@
 import threading
 
-from paper_agent.gui import PaperQueue
+from paper_agent.gui import PaperQueue, get_config_or_env
 from paper_agent.schemas.qa import SummaryRunResult
 
 
@@ -162,8 +162,16 @@ def test_queue_refresh_keeps_result_view_unchanged_without_finished_result():
 
     assert len(updates) == 7
     assert all(update == gr.update() for update in updates[:6])
-    assert "队列状态" in updates[6]
+    assert "队列状态" in updates[6]["value"]
     assert _paper_queue_for(session).take_result() is None
+
+    repeated_updates = queue_refresh(session, {"session_id": None})
+    assert repeated_updates[6] == gr.update()
 
     active_updates = queue_refresh(session, {"session_id": "active"})
     assert all(update == gr.update() for update in active_updates[:6])
+    assert active_updates[6] == gr.update()
+
+
+def test_gui_uses_project_config_for_codex_url():
+    assert get_config_or_env("CODEX_BASE_URL")
