@@ -1826,6 +1826,19 @@ custom_css = """
         width: 100%;
     }
 
+    /* Keep the queue status steady while the timer polls in the background. */
+    #queue-status,
+    #queue-status.pending,
+    #queue-status .pending,
+    #queue-status * {
+        transition: none !important;
+    }
+    #queue-status.pending,
+    #queue-status .pending,
+    div.pending:has(#queue-status) {
+        opacity: 1 !important;
+    }
+
     """
 
 demo_recaptcha = """
@@ -1932,7 +1945,7 @@ with gr.Blocks(
             with gr.Row():
                 summary_btn = gr.Button("生成论文总结", variant="primary")
                 cancellation_btn = gr.Button("取消", variant="secondary")
-            queue_status = gr.Markdown("队列为空。")
+            queue_status = gr.Markdown("队列为空。", elem_id="queue-status")
             gr.Markdown("""
 ### ⚠️ 使用说明：
 - 总结会调用 config.json 中的 CODEX_BASE_URL、CODEX_API_KEY、CODEX_MODEL
@@ -2060,6 +2073,8 @@ with gr.Blocks(
             diagnostic_files,
             queue_status,
         ],
+        show_progress="hidden",
+        queue=False,
     )
 
 
