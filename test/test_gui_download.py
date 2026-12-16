@@ -204,6 +204,32 @@ def test_download_with_limit_reuses_existing_local_pdf_before_network():
         session_factory.assert_not_called()
 
 
+def test_download_with_limit_reuses_versioned_arxiv_local_pdf_before_network(tmp_path):
+    local_pdf = tmp_path / "2607.03795v1.pdf"
+    local_pdf.write_bytes(b"%PDF-1.7\nversioned local")
+
+    with (
+        patch("paper_agent.gui._local_pdf_search_dirs", return_value=[tmp_path]),
+        patch("paper_agent.gui._try_curl_download") as curl_download,
+        patch("paper_agent.gui._try_parallel_range_download") as parallel_download,
+        patch("paper_agent.gui.requests.Session") as session_factory,
+    ):
+        path = Path(
+            download_with_limit(
+                "https://arxiv.org/pdf/2607.03795",
+                tmp_path,
+                None,
+            )
+        )
+
+    assert path.name == "2607.03795.pdf"
+    assert path.read_bytes() == b"%PDF-1.7\nversioned local"
+    assert local_pdf.exists()
+    curl_download.assert_not_called()
+    parallel_download.assert_not_called()
+    session_factory.assert_not_called()
+
+
 def test_download_with_limit_reuses_near_matching_browser_download_name():
     with TemporaryDirectory() as temp_dir:
         output = Path(temp_dir)

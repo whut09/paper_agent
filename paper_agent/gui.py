@@ -158,6 +158,7 @@ def download_with_limit(
     save_path: Path,
     size_limit: int | None,
     progress_callback: DownloadProgressCallback | None = None,
+    timeout: tuple[float, float] | None = None,
 ) -> str:
     """
     This function downloads a file from a URL and saves it to a specified path.
@@ -197,7 +198,7 @@ def download_with_limit(
     target: Path | None = None
     temp_target: Path | None = None
     last_error: requests.exceptions.RequestException | None = None
-    timeout = _download_timeout()
+    timeout = timeout or _download_timeout()
     try:
         for mode, proxy, candidate_trust_env in _request_download_candidates(
             url, trust_env, download_proxy
@@ -335,6 +336,8 @@ def _find_local_pdf_candidate(filename: str, save_path: Path) -> Path | None:
         candidate = directory / filename
         if _usable_local_pdf(candidate):
             return candidate
+    expected_stem = Path(filename).stem.lower()
+    expected_base = re.sub(r"v\d+$", "", expected_stem)
     for directory in search_dirs:
         if not directory.exists() or not directory.is_dir():
             continue
@@ -344,6 +347,16 @@ def _find_local_pdf_candidate(filename: str, save_path: Path) -> Path | None:
             continue
         for candidate in matches:
             if _usable_local_pdf(candidate):
+                return candidate
+        try:
+            versioned_matches = sorted(directory.glob(f"{expected_base}*.pdf"))
+        except OSError:
+            continue
+        for candidate in versioned_matches:
+            if not _usable_local_pdf(candidate):
+                continue
+            candidate_base = re.sub(r"v\d+$", "", candidate.stem.lower())
+            if candidate_base == expected_base:
                 return candidate
     expected_tokens = _filename_match_tokens(filename)
     if not expected_tokens:
@@ -1281,7 +1294,32 @@ class PaperQueue:
     def _download_one(self, item: dict[str, object], options: dict[str, object]) -> Path:
         target = Path("paper_agent_files") / "queue-downloads" / str(item["name"])
         target.mkdir(parents=True, exist_ok=True)
-        return download_with_limit(str(item["url"]), target, None)
+        last_update = 0.0
+
+        def progress(downloaded: int, total: int | None) -> None:
+            nonlocal last_update
+            now = time.monotonic()
+            if now - last_update < 0.5:
+                return
+            last_update = now
+            if total:
+                detail = (
+                    f"正在下载 {downloaded / 1024 / 1024:.1f}/"
+                    f"{total / 1024 / 1024:.1f} MB"
+                )
+            else:
+                detail = f"正在下载 {downloaded / 1024 / 1024:.1f} MB"
+            with self._lock:
+                if item["status"] == "downloading":
+                    item["detail"] = detail
+
+        return download_with_limit(
+            str(item["url"]),
+            target,
+            None,
+            progress_callback=progress,
+            timeout=(10, 30),
+        )
 
     def _summarize_one(self, item: dict[str, object], options: dict[str, object]) -> SummaryRunResult:
         return summarize_paper_detailed(
