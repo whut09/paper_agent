@@ -933,6 +933,8 @@ def _queue_detail(value: object) -> str:
 class PaperQueue:
     """Download -> summary pipeline for a batch of paper URLs."""
 
+    ACTIVE_STATUSES = {"pending", "downloading", "downloaded", "summarizing"}
+
     def __init__(
         self,
         download_workers: int | None = None,
@@ -973,7 +975,7 @@ class PaperQueue:
                     (
                         item
                         for item in self.items
-                        if item["url"] == url and item["status"] not in {"failed", "cancelled"}
+                        if item["url"] == url and item["status"] in self.ACTIVE_STATUSES
                     ),
                     None,
                 )
@@ -996,6 +998,14 @@ class PaperQueue:
                 self._item_cancel[str(item["id"])] = threading.Event()
             accepted.append(url)
         return accepted, rejected
+
+    def has_active(self, url: str) -> bool:
+        normalized = _validate_paper_url(url)
+        with self._lock:
+            return any(
+                item["url"] == normalized and item["status"] in self.ACTIVE_STATUSES
+                for item in self.items
+            )
 
     def start(self, options: dict[str, object]) -> bool:
         """Start workers if needed and dispatch any newly queued links.
@@ -1583,8 +1593,28 @@ def _submit_links_to_queue(
 ) -> tuple:
     if flag_demo and not verify_recaptcha(recaptcha_response):
         raise gr.Error("reCAPTCHA fail")
+    raw_entries = [
+        line.strip()
+        for line in str(link_input or "").splitlines()
+        if line.strip()
+    ]
+    if not raw_entries:
+        raise gr.Error("No input")
     controller = _paper_queue_for(queue_session)
-    accepted, rejected = controller.enqueue(link_input)
+    new_urls: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_entries:
+        try:
+            url = _validate_paper_url(raw)
+        except gr.Error as exc:
+            raise gr.Error(f"{raw}：{exc}") from exc
+        if url in seen or controller.has_active(url):
+            continue
+        seen.add(url)
+        new_urls.append(url)
+    if not new_urls:
+        return _queue_submit_response()
+    _accepted, rejected = controller.enqueue(new_urls)
     if rejected:
         raise gr.Error("；".join(rejected))
     try:

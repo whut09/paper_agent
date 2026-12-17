@@ -175,3 +175,27 @@ def test_queue_refresh_keeps_result_view_unchanged_without_finished_result():
 
 def test_gui_uses_project_config_for_codex_url():
     assert get_config_or_env("CODEX_BASE_URL")
+
+
+def test_submit_duplicate_active_link_is_ignored_without_error(monkeypatch):
+    from paper_agent import gui
+
+    active_url = "https://example.org/2601.00001.pdf"
+
+    class FakeQueue:
+        def has_active(self, url):
+            return url == active_url
+
+        def enqueue(self, urls):
+            raise AssertionError("active duplicate should not be enqueued again")
+
+        def start(self, options):
+            raise AssertionError("active duplicate should not restart the queue")
+
+    monkeypatch.setattr(gui, "_paper_queue_for", lambda session: FakeQueue())
+
+    updates = gui._submit_links_to_queue(
+        active_url, "All", "", 13, "", "duplicate-session"
+    )
+
+    assert len(updates) == 6
