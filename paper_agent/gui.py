@@ -13,7 +13,7 @@ from asyncio import CancelledError
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import gradio as gr
 import requests
@@ -930,6 +930,13 @@ def _queue_detail(value: object) -> str:
     return text[:220]
 
 
+def _gradio_file_url(value: object) -> str:
+    path = Path(str(value or ""))
+    if not path.is_file():
+        return ""
+    return f"/gradio_api/file={quote(path.resolve().as_posix(), safe='/:')}"
+
+
 class PaperQueue:
     """Download -> summary pipeline for a batch of paper URLs."""
 
@@ -1175,10 +1182,23 @@ class PaperQueue:
                 continue
             lines.append(f"\n**{title}（{len(rows)}）**")
             for item in rows:
-                artifact = item["docx"] or item["pdf"] or item["url"]
+                name = _queue_detail(item["name"])
+                artifact_links: list[str] = []
+                if item["status"] == "success":
+                    docx_url = _gradio_file_url(item["docx"])
+                    pdf_url = _gradio_file_url(item["pdf"])
+                    if docx_url:
+                        artifact_links.append(f"[下载 Word]({docx_url})")
+                        name = f"[{name}]({docx_url})"
+                    if pdf_url:
+                        artifact_links.append(f"[预览 PDF]({pdf_url})")
+                artifact = (
+                    " / ".join(artifact_links)
+                    if artifact_links
+                    else _queue_detail(item["docx"] or item["pdf"] or item["url"])
+                )
                 lines.append(
-                    f"- {_queue_detail(item['name'])}："
-                    f"{_queue_detail(artifact)} — {_queue_detail(item['detail'])}"
+                    f"- {name}：{artifact} — {_queue_detail(item['detail'])}"
                 )
         return "\n".join(lines)
 
@@ -2166,9 +2186,15 @@ def setup_gui(
     auth_kwargs = {}
     if len(user_list) > 0:
         auth_kwargs = {"auth": user_list, "auth_message": html}
+    allowed_paths = [str(Path("paper_agent_files").resolve())]
 
     if flag_demo:
-        demo.launch(server_name="0.0.0.0", max_file_size="5mb", inbrowser=True)
+        demo.launch(
+            server_name="0.0.0.0",
+            max_file_size="5mb",
+            inbrowser=True,
+            allowed_paths=allowed_paths,
+        )
         return
 
     _ensure_local_proxy_bypass()
@@ -2184,6 +2210,7 @@ def setup_gui(
                 inbrowser=True,
                 share=share,
                 server_port=server_port,
+                allowed_paths=allowed_paths,
                 **auth_kwargs,
             )
             return
@@ -2206,6 +2233,7 @@ def setup_gui(
         inbrowser=True,
         share=True,
         server_port=server_port,
+        allowed_paths=allowed_paths,
         **auth_kwargs,
     )
 

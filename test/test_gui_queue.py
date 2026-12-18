@@ -1,6 +1,7 @@
 import threading
+from urllib.parse import quote
 
-from paper_agent.gui import PaperQueue, get_config_or_env
+from paper_agent.gui import PaperQueue, _gradio_file_url, get_config_or_env
 from paper_agent.schemas.qa import SummaryRunResult
 
 
@@ -199,3 +200,32 @@ def test_submit_duplicate_active_link_is_ignored_without_error(monkeypatch):
     )
 
     assert len(updates) == 6
+
+
+def test_queue_render_links_each_successful_docx_for_download(tmp_path):
+    pdf = tmp_path / "2607.03795.pdf"
+    pdf.write_bytes(b"%PDF-1.7")
+    docx = tmp_path / "2607.03795-summary.docx"
+    docx.write_bytes(b"docx")
+
+    controller = PaperQueue()
+    controller.items.append(
+        {
+            "id": "item-1",
+            "url": "https://arxiv.org/pdf/2607.03795",
+            "name": "01-2607.03795",
+            "status": "success",
+            "detail": "生成成功",
+            "pdf": str(pdf),
+            "docx": str(docx),
+        }
+    )
+
+    rendered = controller.render()
+
+    docx_url = _gradio_file_url(docx)
+    pdf_url = _gradio_file_url(pdf)
+    assert docx_url == f"/gradio_api/file={quote(docx.resolve().as_posix(), safe='/:')}"
+    assert f"[下载 Word]({docx_url})" in rendered
+    assert f"[预览 PDF]({pdf_url})" in rendered
+    assert f"[01-2607.03795]({docx_url})" in rendered
